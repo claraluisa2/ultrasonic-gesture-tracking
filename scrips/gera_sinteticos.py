@@ -56,7 +56,7 @@ RUIDO_CM = (0.2, 0.8)             # desvio-padrão do ruído gaussiano
 P_PICO_MAX = 0.06                 # probabilidade de leitura com pico isolado
 PICO_CM = (4.0, 12.0)
 P_FALHA_MAX = 0.06                # real medido: 0 a ~6% por amostra
-DIST_MIN_CM, DIST_MAX_CM = 2.0, 45.0   # fora disso o sensor devolve -1
+DIST_MIN_CM, DIST_MAX_CM = 2.0, 20.0   # fora disso o sensor devolve -1
 
 
 # ============================================================
