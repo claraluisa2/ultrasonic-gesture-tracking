@@ -1,12 +1,18 @@
 """
 Treina o MLP, quantiza para int8 e exporta para o firmware.
 
-    python treinar_exportar.py                          # usa ../dados/dataset/dataset.npz
-    python treinar_exportar.py --pasta ../dados_brinquedo
+    python treinar_exportar.py                          # usa ../dados/dataset/dataset.csv
+    python treinar_exportar.py --entrada ../dados/dataset/dataset.csv
+    python treinar_exportar.py --entrada ../dados/dataset/dataset.npz
+    python treinar_exportar.py --cv                     # só a validação cruzada agrupada (não exporta)
 
-Rede: N_ENTRADA (33) -> 16 (ReLU) -> N_CLASSES. Treino em numpy (Adam + entropia cruzada).
+Rede: 38 entradas -> 16 (ReLU) -> N_CLASSES. Treino em numpy (Adam + entropia cruzada).
+A ordem das 38 colunas é a do firmware: x0,y0,...,x15,y15, duração, largura, altura, caminho,
+fechamento, giro.
 
-Saídas em firmware/:
+Saídas:
+    modelo/modelo.npz  pesos int8 + parâmetros (para recarregar sem treinar de novo)
+Em firmware/:
     model.h         pesos int8, biases int32 e constantes de requantização
     test_vectors.h  20 vetores de entrada e a resposta esperada (para conferir o C contra o Python)
 
@@ -16,9 +22,13 @@ import argparse
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 PASTA_DADOS = Path(__file__).resolve().parent.parent / "dados"
 PASTA_FIRMWARE = Path(__file__).resolve().parent / "firmware"
+PASTA_MODELO = Path(__file__).resolve().parent / "modelo"
+COLUNAS = ([f"{e}{k}" for k in range(16) for e in ("x", "y")]
+           + ["duracao", "largura", "altura", "caminho", "fechamento", "giro"])
 
 # --- treino ---
 OCULTA = 16
@@ -39,7 +49,31 @@ N_VETORES_TESTE = 20
 DIF_MAX_PP = 2.0                  # float x int8, em pontos percentuais
 ACURACIA_MIN = 0.90
 FALSO_ACEITE_MAX = 0.02           # 'nenhuma' reconhecida como gesto
-CLASSE_NENHUMA = "nenhuma"
+CLASSES_NENHUMA = ("nenhum", "nenhuma")   # o gera_sinteticos.py grava "nenhum"
+FOLDS_CV = 5
+
+
+# ============================================================
+# DADOS
+# ============================================================
+def carregar(caminho):
+    """dataset.csv (do gera_sinteticos.py) ou dataset.npz. Devolve um dict com os arrays."""
+    if caminho.suffix == ".npz":
+        z = np.load(caminho)
+        return {"Xt": z["X_treino"].astype(np.float64), "yt": z["y_treino"],
+                "ot": z["origem_treino"], "Xv": z["X_val"].astype(np.float64), "yv": z["y_val"],
+                "ov": z["origem_val"], "classes": [str(c) for c in z["classes"]]}
+    df = pd.read_csv(caminho)
+    faltam = [c for c in COLUNAS + ["particao", "classe", "origem"] if c not in df.columns]
+    if faltam:
+        raise SystemExit(f"{caminho} não tem as colunas {faltam}")
+    classes = sorted(df["classe"].astype(str).unique())
+    idx = {c: i for i, c in enumerate(classes)}
+    tr, va = df[df["particao"] == "treino"], df[df["particao"] != "treino"]
+    return {"Xt": tr[COLUNAS].to_numpy(np.float64), "yt": tr["classe"].map(idx).to_numpy(),
+            "ot": tr["origem"].to_numpy(), "Xv": va[COLUNAS].to_numpy(np.float64),
+            "yv": va["classe"].map(idx).to_numpy(), "ov": va["origem"].to_numpy(),
+            "classes": classes, "tipo_t": tr["tipo"].to_numpy()}
 
 
 # ============================================================
@@ -144,12 +178,48 @@ def matriz_confusao(y, pred, classes):
         print(f"{c:<{larg}}" + "".join(f"{n:>8}" for n in mc[i]))
 
 
+def indice_nenhuma(classes):
+    for nome in CLASSES_NENHUMA:
+        if nome in classes:
+            return classes.index(nome)
+    return None
+
+
 def falso_aceite(y, pred, classes):
-    if CLASSE_NENHUMA not in classes:
+    n = indice_nenhuma(classes)
+    if n is None:
         return None
-    n = classes.index(CLASSE_NENHUMA)
     sel = y == n
     return float((pred[sel] != n).mean()) if sel.any() else None
+
+
+def recall_por_classe(y, pred, classes):
+    return {c: (float((pred[y == i] == i).mean()), int((y == i).sum()))
+            for i, c in enumerate(classes) if (y == i).any()}
+
+
+def validacao_cruzada(d, classes):
+    """Validação cruzada AGRUPADA por gesto real: as sintéticas de um gesto nunca ficam no treino
+    quando o gesto está no teste. Testa só em gestos reais. Usa todos os 76 reais, não só os 19 da
+    validação, então é menos otimista que uma divisão única (mas continua sendo UMA sessão)."""
+    X = np.vstack([d["Xt"], d["Xv"]])
+    y = np.concatenate([d["yt"], d["yv"]])
+    o = np.concatenate([d["ot"], d["ov"]])
+    real = np.concatenate([d["tipo_t"] == "real", np.ones(len(d["Xv"]), bool)])
+    ids_real = np.array(sorted(set(o[real])))
+    rng = np.random.default_rng(SEED)
+    rng.shuffle(ids_real)
+    pred_todos, y_todos = [], []
+    for k in range(FOLDS_CV):
+        teste_ids = set(ids_real[k::FOLDS_CV])
+        no_teste = np.array([a in teste_ids for a in o])
+        tr = ~no_teste
+        params = treinar(X[tr], y[tr], len(classes), np.random.default_rng(SEED + k))
+        q = quantizar_modelo(params, X[tr])
+        sel = no_teste & real
+        pred_todos.append(logits_int8(q, quantizar_entrada(X[sel])).argmax(1))
+        y_todos.append(y[sel])
+    return np.concatenate(y_todos), np.concatenate(pred_todos)
 
 
 # ============================================================
@@ -214,20 +284,40 @@ static const int32_t GNN_TESTE_MARGEM[GNN_N_TESTES] = {{{vetor_c(margens)}}};
 # ============================================================
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pasta", type=Path, default=PASTA_DADOS)
+    ap.add_argument("--entrada", type=Path, default=PASTA_DADOS / "dataset" / "dataset.csv",
+                    help="dataset.csv ou dataset.npz gerado pelo gera_sinteticos.py")
     ap.add_argument("--firmware", type=Path, default=PASTA_FIRMWARE)
+    ap.add_argument("--modelo", type=Path, default=PASTA_MODELO)
+    ap.add_argument("--cv", action="store_true", help="só validação cruzada agrupada (não exporta)")
     args = ap.parse_args()
     rng = np.random.default_rng(SEED)
 
-    z = np.load(args.pasta / "dataset" / "dataset.npz")
-    Xt, yt = z["X_treino"].astype(np.float64), z["y_treino"]
-    Xv, yv = z["X_val"].astype(np.float64), z["y_val"]
-    classes = [str(c) for c in z["classes"]]
+    d = carregar(args.entrada)
+    Xt, yt, Xv, yv, classes = d["Xt"], d["yt"], d["Xv"], d["yv"], d["classes"]
     if len(classes) < 2:
-        raise SystemExit(f"Só existe a classe {classes}. Grave outras classes (e '{CLASSE_NENHUMA}') primeiro.")
+        raise SystemExit(f"Só existe a classe {classes}. Grave outras classes (e 'nenhum') primeiro.")
+    if indice_nenhuma(classes) is None:
+        print("ATENÇÃO: não há classe 'nenhum': o falso aceite não pode ser medido.")
 
     print(f"classes: {classes}")
     print(f"treino: {len(Xt)} | validação (só reais): {len(Xv)}")
+    sessoes = {str(o).split(":")[0] for o in np.concatenate([d["ot"], d["ov"]])}
+    if len(sessoes) < 3:
+        print(f"ATENÇÃO: {len(sessoes)} sessão(ões) nos dados: a validação é otimista "
+              f"(mesma sessão, mesmas condições).")
+
+    if args.cv:
+        y, p = validacao_cruzada(d, classes)
+        print(f"\nValidação cruzada agrupada ({FOLDS_CV} folds, {len(y)} gestos reais, int8): "
+              f"{np.mean(p == y):.1%}")
+        matriz_confusao(y, p, classes)
+        for c, (r, n) in recall_por_classe(y, p, classes).items():
+            print(f"  recall {c}: {r:.0%} (n={n})")
+        fa = falso_aceite(y, p, classes)
+        if fa is not None:
+            print(f"  falso aceite ('nenhum' lido como gesto): {fa:.1%}")
+        return
+
     params = treinar(Xt, yt, len(classes), rng)
     q = quantizar_modelo(params, Xt)
 
@@ -238,19 +328,27 @@ def main():
         lf = logits_float(params, X)
         li = logits_int8(q, quantizar_entrada(X))
         pf, pi = lf.argmax(1), li.argmax(1)
-        resultado[nome] = (y, pf, pi)
+        resultado[nome] = (y, pf, pi, li)
         print(f"\n[{nome}] acurácia float {np.mean(pf == y):.1%} | int8 {np.mean(pi == y):.1%} "
               f"| concordância float x int8 {np.mean(pf == pi):.1%}")
     if len(Xv):
         print("\nMatriz de confusão (validação, int8):")
-        y, _, pi = resultado["validação"]
+        y, _, pi, li = resultado["validação"]
         matriz_confusao(y, pi, classes)
+        for c, (r, n) in recall_por_classe(y, pi, classes).items():
+            print(f"  recall {c}: {r:.0%} (n={n})")
+        m = margem(li)
+        certo = pi == y
+        if certo.any():
+            print(f"  margem (int8) nos acertos: mín {m[certo].min()}, mediana {int(np.median(m[certo]))}")
+        if (~certo).any():
+            print(f"  margem (int8) nos erros:   máx {m[~certo].max()}  (base para o limiar do controlador)")
     else:
-        print("\nSem amostras de validação (poucas amostras reais por classe): métricas só no treino.")
+        print("\nSem amostras de validação: métricas só no treino.")
 
     # --- metas ---
     nome_m = "validação" if len(Xv) else "treino"
-    y, pf, pi = resultado[nome_m]
+    y, pf, pi, _ = resultado[nome_m]
     acc_f, acc_i = np.mean(pf == y), np.mean(pi == y)
     fa = falso_aceite(y, pi, classes)
     print(f"\nMetas (medidas em {nome_m}):")
@@ -258,10 +356,15 @@ def main():
     dif = abs(acc_f - acc_i) * 100
     print(f"  |float - int8| <= {DIF_MAX_PP} p.p.:        {dif:.1f} p.p.  {'OK' if dif <= DIF_MAX_PP else 'ATENÇÃO'}")
     if fa is not None:
-        print(f"  falso aceite <= {FALSO_ACEITE_MAX:.0%}:              {fa:.1%}  {'OK' if fa <= FALSO_ACEITE_MAX else 'ATENÇÃO'}")
+        n_nen = int((y == indice_nenhuma(classes)).sum())
+        print(f"  falso aceite <= {FALSO_ACEITE_MAX:.0%}:              {fa:.1%}  (n={n_nen})  "
+              f"{'OK' if fa <= FALSO_ACEITE_MAX else 'ATENÇÃO'}")
 
     # --- exportação ---
     args.firmware.mkdir(parents=True, exist_ok=True)
+    args.modelo.mkdir(parents=True, exist_ok=True)
+    np.savez(args.modelo / "modelo.npz", W1=q["W1"], b1=q["b1"], W2=q["W2"], b2=q["b2"],
+             mult=q["mult"], shift=q["shift"], classes=np.array(classes))
     if len(Xv):   # vetores de teste: primeiro os de validação, depois sorteados do treino
         X_todos = np.vstack([Xv, Xt])
         escolha = np.concatenate([np.arange(len(Xv)), len(Xv) + rng.permutation(len(Xt))])
@@ -279,9 +382,9 @@ def main():
     flash = q["W1"].size + q["W2"].size + 4 * (OCULTA + n_saida)
     ram = n_entrada + OCULTA            # entrada int8 + ativações da oculta (int8)
     print(f"\nRede: {n_entrada} -> {OCULTA} (ReLU) -> {n_saida} | {n_param} parâmetros")
-    print(f"Flash dos pesos: {flash} bytes (int8 + biases int32) | RAM da rede: ~{ram} bytes")
+    print(f"Flash dos pesos: {flash} bytes (int8 + biases int32) | RAM da rede: ~{ram} bytes (estimativas)")
     print(f"Requantização da oculta: mult={q['mult']}, shift={q['shift']}")
-    print(f"Arquivos em: {args.firmware}")
+    print(f"Arquivos em: {args.firmware} e {args.modelo}")
 
 
 if __name__ == "__main__":
