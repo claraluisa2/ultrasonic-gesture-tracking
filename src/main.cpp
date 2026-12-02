@@ -1,78 +1,137 @@
+
 #include <Arduino.h>
+#include "include/gestos_nn.h"
+#include "include/test_vectors.h"
 
-// HC-SR04 nº 1  (mede o eixo X)
-#define TRIG1 5
-#define ECHO1 18   // ATENÇÃO: o ECHO do HC-SR04 sai em 5 V -> use divisor 1k/2k antes do ESP32-S3
+static const unsigned long INTERVALO_TESTE = 10000;
 
-// HC-SR04 nº 2  (mede o eixo Y)
-#define TRIG2 6
-#define ECHO2 7    // idem: divisor de tensão
+void executarTestes() {
+    int acertos = 0;
 
-// Alcance útil limitado a 20 cm. Eco que demora mais que isso vira "leitura inválida" (-1),
-// o que descarta paredes e objetos de fundo em vez de tratá-los como gesto.
-#define DIST_MIN_CM 2.0f
-#define DIST_MAX_CM 20.0f
-#define TIMEOUT_US 4000UL // margem para o eco de ida e volta de até 20 cm
+    Serial.println();
+    Serial.println("========================================");
+    Serial.println(" TESTE DA REDE NEURAL - ESP32-S3");
+    Serial.println("========================================");
 
-#define PERIODO_MS 70           // uma amostra completa (d1 e d2) a cada 70 ms (~14 Hz)
-#define INTERVALO_SENSORES_MS 30  // deixa o eco de um sensor morrer antes de disparar o outro
+    Serial.printf("Entradas: %d\n", GNN_N_ENTRADA);
+    Serial.printf("Neuronios ocultos: %d\n", GNN_N_OCULTA);
+    Serial.printf("Classes: %d\n", GNN_N_SAIDA);
+    Serial.printf("Vetores de teste: %d\n", GNN_N_TESTES);
 
+    Serial.println();
+    Serial.println("Comparacao Python x C++:");
+    Serial.println("----------------------------------------");
 
-float lerDistancia(int trigPin, int echoPin) {
-    digitalWrite(trigPin, LOW);
-    delayMicroseconds(2);
+    for (int i = 0; i < GNN_N_TESTES; i++) {
+        int32_t margem = 0;
 
-    digitalWrite(trigPin, HIGH);
-    delayMicroseconds(10);
+        int classe = gnn_classificar(
+            GNN_TESTE_X[i],
+            &margem
+        );
 
-    digitalWrite(trigPin, LOW);
+        int classe_esperada = GNN_TESTE_CLASSE[i];
+        int32_t margem_esperada = GNN_TESTE_MARGEM[i];
 
-    unsigned long duracao = pulseIn(echoPin, HIGH, TIMEOUT_US);
+        bool classe_ok = (classe == classe_esperada);
+        bool margem_ok = (margem == margem_esperada);
 
-    if (duracao == 0) {
-        return -1;
+        if (classe_ok && margem_ok) {
+            acertos++;
+        }
+
+        Serial.printf(
+            "Vetor %02d | Classe: %s | Esperada: %s | ",
+            i + 1,
+            GNN_CLASSES[classe],
+            GNN_CLASSES[classe_esperada]
+        );
+
+        Serial.printf(
+            "Margem: %ld | Esperada: %ld | ",
+            (long)margem,
+            (long)margem_esperada
+        );
+
+        Serial.println(
+            (classe_ok && margem_ok) ? "OK" : "ERRO"
+        );
     }
 
-    float distancia = duracao / 58.0f;
+    Serial.println("----------------------------------------");
 
-    if (distancia < DIST_MIN_CM || distancia > DIST_MAX_CM) {
-        return -1;
+    Serial.printf(
+        "Resultado: %d/%d correspondencias exatas\n",
+        acertos,
+        GNN_N_TESTES
+    );
+
+    // ----------------------------------------
+    // MEDICAO DO TEMPO DE INFERENCIA
+    // ----------------------------------------
+
+    const int REPETICOES = 50;
+
+    uint32_t inicio = micros();
+
+    volatile int resultado = 0;
+
+    for (int r = 0; r < REPETICOES; r++) {
+        for (int i = 0; i < GNN_N_TESTES; i++) {
+            int32_t margem = 0;
+
+            resultado += gnn_classificar(
+                GNN_TESTE_X[i],
+                &margem
+            );
+        }
     }
 
-    return distancia;
+    uint32_t fim = micros();
+
+    uint32_t total_inferencias =
+        REPETICOES * GNN_N_TESTES;
+
+    float tempo_medio =
+        (float)(fim - inicio) / total_inferencias;
+
+    Serial.println();
+    Serial.println("Medicao de desempenho:");
+    Serial.println("----------------------------------------");
+
+    Serial.printf(
+        "Total de inferencias: %lu\n",
+        (unsigned long)total_inferencias
+    );
+
+    Serial.printf(
+        "Tempo total: %lu us\n",
+        (unsigned long)(fim - inicio)
+    );
+
+    Serial.printf(
+        "Tempo medio por inferencia: %.2f us\n",
+        tempo_medio
+    );
+
+    Serial.printf(
+        "Resultado auxiliar: %d\n",
+        (int)resultado
+    );
+
+    Serial.println("========================================");
 }
-
 
 void setup() {
     Serial.begin(115200);
 
-    pinMode(TRIG1, OUTPUT);
-    pinMode(ECHO1, INPUT);
-    pinMode(TRIG2, OUTPUT);
-    pinMode(ECHO2, INPUT);
+    delay(1500);
 
-    digitalWrite(TRIG1, LOW);
-    digitalWrite(TRIG2, LOW);
+    Serial.println("Inicializando teste...");
+    executarTestes();
 }
 
 void loop() {
-    // Período fixo: o intervalo entre amostras fica constante (~70 ms),
-    // o que importa porque o tempo é uma feature da rede neural.
-    static uint32_t proxima = millis();
-
-    uint32_t t = millis();
-    float d1 = lerDistancia(TRIG1, ECHO1);
-    delay(INTERVALO_SENSORES_MS);
-    float d2 = lerDistancia(TRIG2, ECHO2);
-
-    // Formato esperado pelos scripts Python: tempo_ms,d1,d2  (-1 = leitura inválida)
-    Serial.printf("%lu,%.1f,%.1f\n", (unsigned long)t, d1, d2);
-
-    proxima += PERIODO_MS;
-    int32_t resta = (int32_t)(proxima - millis());
-    if (resta > 0) {
-        delay(resta);
-    } else {
-        proxima = millis();  // atrasou: ressincroniza em vez de acumular atraso
-    }
+    delay(INTERVALO_TESTE);
+    executarTestes();
 }
