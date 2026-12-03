@@ -1,8 +1,7 @@
-
 """
 Monitoramento em tempo real + coleta guiada dos sensores HC-SR04.
 
-Serial esperada:
+Serial esperada (firmware v1, ponto médio, INTERVALO_SENSORES_MS = 20):
     tempo_ms,d1,d2
 
 Controles:
@@ -13,6 +12,10 @@ Controles:
 
 A coleta é realizada sem interromper o monitoramento.
 Os dados brutos são preservados, inclusive -1 (sensor inválido).
+
+Tempo: todo o tempo salvo (tempo_ms, t_rel_ms, duração, janela de coleta)
+vem do relógio do ESP32. O relógio do PC só é usado para a contagem
+regressiva e como seguro caso a serial pare de chegar.
 """
 
 import collections
@@ -26,9 +29,27 @@ import matplotlib.pyplot as plt
 import numpy as np
 import serial
 
-from matplotlib.animation import FuncAnimation
-from matplotlib.patches import Rectangle
-from matplotlib.widgets import TextBox
+# Desliga os atalhos padrão do matplotlib que colidem com os nossos
+# (s = salvar figura, q = sair, r = home, c = voltar, f = tela cheia...).
+# Precisa ser feito ANTES de criar a figura.
+for _k in (
+    "keymap.save",
+    "keymap.quit",
+    "keymap.quit_all",
+    "keymap.home",
+    "keymap.back",
+    "keymap.forward",
+    "keymap.fullscreen",
+    "keymap.grid",
+    "keymap.yscale",
+    "keymap.xscale",
+):
+    if _k in plt.rcParams:
+        plt.rcParams[_k] = []
+
+from matplotlib.animation import FuncAnimation  # noqa: E402
+from matplotlib.patches import Rectangle  # noqa: E402
+from matplotlib.widgets import TextBox  # noqa: E402
 
 
 # ============================================================
@@ -38,20 +59,34 @@ from matplotlib.widgets import TextBox
 PORTA = "COM4"            # No Linux, provavelmente será /dev/ttyUSB0
 BAUDRATE = 115200
 
-JANELA_S = 4.0           # Histórico visual em segundos
-LIM_CM = (0, 100)        # Limites dos gráficos
-AREA_UTIL = (40, 60)      # Área de referência do gesto
+# Identificação do firmware. Grave junto de cada amostra para nunca
+# misturar dados coletados com firmwares diferentes.
+FIRMWARE = "v1_ponto_medio_20ms"
 
-ALFA = 0.5              # Suavização exponencial
+JANELA_S = 4.0            # Histórico visual em segundos
+LIM_CM = (0, 22)          # Limites dos gráficos (firmware descarta > 20 cm)
+AREA_UTIL = (5, 15)       # Área de referência do gesto (ajuste ao gesto real)
 
-DURACAO_COLETA = 3.0    # Duração de cada gesto
-CONTAGEM_REGRESSIVA = 3  # Tempo para se preparar antes da coleta
+ALFA = 0.5                # Suavização exponencial
+
+DURACAO_COLETA = 3.0      # Duração de cada gesto (medida no relógio do ESP32)
+CONTAGEM_REGRESSIVA = 3   # Tempo para se preparar antes da coleta
+
+# Período nominal do firmware e limite para considerar um "buraco".
+PERIODO_ESP_MS = 70
+LIMITE_BURACO_MS = 85     # dt acima disso = ressincronização ou linha perdida
+
+# Se a serial parar de chegar durante a gravação, salva após este tempo extra.
+SEGURO_EXTRA_S = 1.0
+
+# Sem dados válidos por mais que isso = considera a serial parada.
+TIMEOUT_SEM_DADOS_S = 1.0
 
 # Número máximo de pontos mantidos nos gráficos.
 # Os dados salvos em CSV não são limitados por este valor.
 MAX_PONTOS_GRAFICO = 200
 
-# Pasta "dados" localizada dois níveis acima deste script.
+# Pasta "dados" ao lado da pasta onde está este script.
 PASTA_DADOS = Path(__file__).resolve().parent.parent / "dados"
 
 
@@ -102,10 +137,7 @@ class FiltroCausal:
         if np.isnan(self.y):
             self.y = mediana
         else:
-            self.y = (
-                self.alfa * mediana
-                + (1 - self.alfa) * self.y
-            )
+            self.y = self.alfa * mediana + (1 - self.alfa) * self.y
 
         return self.y
 
@@ -120,7 +152,7 @@ def interpretar(linha):
         tempo_ms,d1,d2
 
     Retorna:
-        (tempo, d1, d2)
+        (tempo, d1_bruto, d2_bruto, d1_plot, d2_plot)  ou None
 
     Para os gráficos, -1 vira NaN.
     O valor bruto original continua disponível para ser salvo.
@@ -138,34 +170,10 @@ def interpretar(linha):
     except ValueError:
         return None
 
-    # Valores brutos são mantidos separadamente.
-    d1_bruto = d1
-    d2_bruto = d2
-
-    # NaN é utilizado internamente para o gráfico.
     d1_plot = d1 if d1 > 0 else np.nan
     d2_plot = d2 if d2 > 0 else np.nan
 
-    return tempo, d1_bruto, d2_bruto, d1_plot, d2_plot
-
-
-class DetectorMovimento:
-
-    def __init__(self):
-        # Estado atual do detector
-        self.em_movimento = False
-
-        # Guardará as leituras anteriores
-        self.d1_anterior = None
-        self.d2_anterior = None
-
-        # Indicador de movimento
-        self.movimento = 0
-
-        # Futuramente: contadores para confirmar
-        # o início e o fim do gesto
-        self.contador_inicio = 0
-        self.contador_fim = 0
+    return tempo, d1, d2, d1_plot, d2_plot
 
 
 # ============================================================
@@ -177,6 +185,9 @@ class Painel:
     def __init__(self, ser):
 
         self.ser = ser
+
+        # Buffer de bytes recebidos (linhas podem chegar partidas).
+        self.rx = b""
 
         # Histórico dos gráficos.
         self.t = collections.deque()
@@ -191,6 +202,10 @@ class Painel:
         self.leituras = 0
         self.falhas = 0
 
+        # Último carimbo do ESP32 e última chegada de dado (relógio do PC).
+        self.t_esp_anterior = None
+        self.ultimo_rx = 0.0
+
         # ------------------------------------------------------
         # Controle da coleta
         # ------------------------------------------------------
@@ -200,7 +215,11 @@ class Painel:
         # pronto, contagem, gravando
 
         self.instante_estado = 0.0
-        self.inicio_gravacao = 0.0
+        self.inicio_gravacao = 0.0   # relógio do PC (só para o seguro)
+
+        # Relógio do ESP32 da gravação.
+        self.t0_esp = None           # carimbo da primeira amostra gravada
+        self.fim_pendente = False    # a janela fechou pelo relógio do ESP32
 
         self.buffer_amostra = []
         self.numero_amostra = 0
@@ -232,10 +251,7 @@ class Painel:
         # Reservamos espaço inferior para os campos de coleta.
         self.fig.subplots_adjust(bottom=0.28)
 
-        grade = self.fig.add_gridspec(
-            2, 2,
-            width_ratios=[1, 1.2]
-        )
+        grade = self.fig.add_gridspec(2, 2, width_ratios=[1, 1.2])
 
         self.ax_xy = self.fig.add_subplot(grade[:, 0])
         self.ax_d1 = self.fig.add_subplot(grade[0, 1])
@@ -246,10 +262,7 @@ class Painel:
         self.criar_controles()
 
         # Evento de teclado.
-        self.fig.canvas.mpl_connect(
-            "key_press_event",
-            self.tecla
-        )
+        self.fig.canvas.mpl_connect("key_press_event", self.tecla)
 
         self.fig.tight_layout(rect=(0, 0.24, 1, 1))
 
@@ -260,38 +273,22 @@ class Painel:
     def inicializar_csv(self):
 
         # CSV principal: cada linha representa uma leitura.
-        with open(
-            self.arquivo_dados,
-            "w",
-            newline="",
-            encoding="utf-8"
-        ) as arquivo:
-
-            escritor = csv.writer(arquivo)
-
-            escritor.writerow([
-                "tempo_ms",
-                "t_rel_ms",
+        with open(self.arquivo_dados, "w", newline="", encoding="utf-8") as arq:
+            csv.writer(arq).writerow([
+                "tempo_ms",      # relógio do ESP32
+                "t_rel_ms",      # tempo_ms - tempo_ms da 1ª leitura do gesto
                 "d1",
                 "d2",
                 "gesto",
                 "pessoa",
                 "objeto",
                 "sessao",
-                "amostra"
+                "amostra",
             ])
 
         # CSV secundário: índice de cada gesto coletado.
-        with open(
-            self.arquivo_segmentos,
-            "w",
-            newline="",
-            encoding="utf-8"
-        ) as arquivo:
-
-            escritor = csv.writer(arquivo)
-
-            escritor.writerow([
+        with open(self.arquivo_segmentos, "w", newline="", encoding="utf-8") as arq:
+            csv.writer(arq).writerow([
                 "amostra",
                 "gesto",
                 "pessoa",
@@ -305,7 +302,7 @@ class Painel:
                 "duracao_ms",
                 "quantidade_leituras",
                 "falhas",
-                "percentual_falhas"
+                "percentual_falhas",
             ])
 
     # ==========================================================
@@ -333,25 +330,15 @@ class Painel:
                 AREA_UTIL[1] - AREA_UTIL[0],
                 fill=False,
                 linestyle="--",
-                color="gray"
+                color="gray",
             )
         )
 
         # Trajetória bruta em cinza.
-        self.bruto_xy, = ax.plot(
-            [], [],
-            ".",
-            color="lightgray",
-            markersize=5
-        )
+        self.bruto_xy, = ax.plot([], [], ".", color="lightgray", markersize=5)
 
         # Trajetória filtrada.
-        self.trilha, = ax.plot(
-            [], [],
-            "-",
-            color="C0",
-            alpha=0.4
-        )
+        self.trilha, = ax.plot([], [], "-", color="C0", alpha=0.4)
 
         # Pontos coloridos conforme o tempo.
         self.pontos = ax.scatter([], [], s=25)
@@ -359,40 +346,21 @@ class Painel:
         self.pontos.set_clim(0, JANELA_S)
 
         # Último ponto filtrado.
-        self.atual, = ax.plot(
-            [], [],
-            "o",
-            color="red",
-            markersize=10
-        )
+        self.atual, = ax.plot([], [], "o", color="red", markersize=10)
 
     def configurar_graficos_temporais(self):
 
-        for eixo, nome in (
-            (self.ax_d1, "d1 (cm)"),
-            (self.ax_d2, "d2 (cm)")
-        ):
+        for eixo, nome in ((self.ax_d1, "d1 (cm)"), (self.ax_d2, "d2 (cm)")):
             eixo.set_ylim(*LIM_CM)
             eixo.set_ylabel(nome)
             eixo.grid(alpha=0.3)
 
         self.ax_d1.set_xlim(-JANELA_S, 0)
-        self.ax_d2.set_xlabel(
-            "tempo (s) — 0 = leitura mais recente"
-        )
+        self.ax_d2.set_xlabel("tempo (s) — 0 = leitura mais recente")
 
         # Leituras brutas.
-        self.b1, = self.ax_d1.plot(
-            [], [], ".",
-            color="lightgray",
-            markersize=5
-        )
-
-        self.b2, = self.ax_d2.plot(
-            [], [], ".",
-            color="lightgray",
-            markersize=5
-        )
+        self.b1, = self.ax_d1.plot([], [], ".", color="lightgray", markersize=5)
+        self.b2, = self.ax_d2.plot([], [], ".", color="lightgray", markersize=5)
 
         # Leituras filtradas.
         self.l1, = self.ax_d1.plot([], [], "-", color="C0")
@@ -423,39 +391,41 @@ class Painel:
             "PRONTO | R = iniciar coleta",
             ha="center",
             fontsize=12,
-            weight="bold"
+            weight="bold",
         )
 
         self.fig.text(
             0.5, 0.035,
             "R: coletar | C: limpar | S: estatísticas | Q: sair",
             ha="center",
-            fontsize=10
+            fontsize=10,
         )
 
         self.fig.text(
             0.5, 0.005,
-            f"Sessão: {self.id_sessao}",
+            f"Sessão: {self.id_sessao} | Firmware: {FIRMWARE}",
             ha="center",
-            fontsize=8
+            fontsize=8,
         )
 
     # ==========================================================
     # 8. CONTROLE POR TECLADO
     # ==========================================================
 
+    def digitando(self):
+        """True se algum campo de texto está com o foco de digitação."""
+        return any(
+            getattr(tb, "capturekeystrokes", False)
+            for tb in (self.txt_gesto, self.txt_pessoa, self.txt_objeto)
+        )
+
     def tecla(self, evento):
 
-        tecla = evento.key
-
-        # Não executar atalhos se o usuário estiver digitando
-        # dentro de um campo de texto.
-        if evento.inaxes in (
-            self.txt_gesto.ax,
-            self.txt_pessoa.ax,
-            self.txt_objeto.ax
-        ):
+        # Não executar atalhos enquanto o usuário digita em um campo.
+        if self.digitando():
             return
+
+        tecla = (evento.key or "").lower()
 
         if tecla == "r":
             self.iniciar_coleta()
@@ -480,36 +450,49 @@ class Painel:
             print("Já existe uma coleta em andamento.")
             return
 
+        # Sem dados chegando, a coleta nunca fecharia.
+        if time.monotonic() - self.ultimo_rx > TIMEOUT_SEM_DADOS_S:
+            self.status.set_text("Sem dados do ESP32. Verifique a serial.")
+            print("Coleta recusada: nenhuma leitura recente na serial.")
+            return
+
         # Verifica os campos de identificação.
         gesto = self.txt_gesto.text.strip()
         pessoa = self.txt_pessoa.text.strip()
         objeto = self.txt_objeto.text.strip()
 
         if not gesto or not pessoa or not objeto:
-            self.status.set_text(
-                "Preencha gesto, pessoa e objeto!"
-            )
+            self.status.set_text("Preencha gesto, pessoa e objeto!")
             return
 
         self.numero_amostra += 1
 
         self.buffer_amostra = []
+        self.t0_esp = None
+        self.fim_pendente = False
 
         self.estado = "contagem"
-
-        self.instante_estado = (
-            time.monotonic() + CONTAGEM_REGRESSIVA
-        )
+        self.instante_estado = time.monotonic() + CONTAGEM_REGRESSIVA
 
         self.status.set_text(
-            f"Prepare-se: {gesto.upper()} | "
-            f"Amostra {self.numero_amostra}"
+            f"Prepare-se: {gesto.upper()} | Amostra {self.numero_amostra}"
         )
 
-        print(
-            f"\nPreparando amostra {self.numero_amostra}: "
-            f"{gesto}..."
-        )
+        print(f"\nPreparando amostra {self.numero_amostra}: {gesto}...")
+
+    def abortar_coleta(self, motivo):
+        """Descarta a amostra em andamento (reset do ESP32, por exemplo)."""
+        if self.estado == "pronto":
+            return
+
+        print(f"Coleta abortada: {motivo}")
+        self.status.set_text(f"Coleta abortada: {motivo} | R = tentar de novo")
+
+        self.numero_amostra -= 1   # mantém a numeração contínua
+        self.buffer_amostra = []
+        self.t0_esp = None
+        self.fim_pendente = False
+        self.estado = "pronto"
 
     # ==========================================================
     # 10. RECEPÇÃO E ARMAZENAMENTO DAS LEITURAS
@@ -517,19 +500,23 @@ class Painel:
 
     def ler_serial(self):
 
-        # Lê todas as linhas que já chegaram na serial.
-        while self.ser.in_waiting:
+        # Acumula tudo o que chegou. Uma linha pode vir partida entre
+        # duas leituras; só processamos linhas completas (terminadas em \n).
+        n = self.ser.in_waiting
+        if n:
+            self.rx += self.ser.read(n)
 
-            bruto = self.ser.readline()
+        if b"\n" not in self.rx:
+            # Proteção contra lixo sem quebra de linha crescendo sem fim.
+            if len(self.rx) > 4096:
+                self.rx = b""
+            return
 
-            # Ignora linhas incompletas.
-            if not bruto.endswith(b"\n"):
-                continue
+        *linhas, self.rx = self.rx.split(b"\n")
 
-            linha = bruto.decode(
-                "utf-8",
-                errors="ignore"
-            )
+        for bruto in linhas:
+
+            linha = bruto.decode("utf-8", errors="ignore")
 
             amostra = interpretar(linha)
 
@@ -538,7 +525,26 @@ class Painel:
 
             t, a_bruto, b_bruto, a, b = amostra
 
-            # Histórico do monitoramento.
+            # --------------------------------------------------
+            # Verificação do carimbo do ESP32
+            # --------------------------------------------------
+            if self.t_esp_anterior is not None and t <= self.t_esp_anterior:
+
+                if t < self.t_esp_anterior - 1000:
+                    # Relógio voltou muito: o ESP32 reiniciou.
+                    print("ESP32 reiniciou (tempo voltou).")
+                    self.abortar_coleta("ESP32 reiniciou")
+                    self.limpar_graficos()
+                else:
+                    # Linha repetida ou corrompida: ignora.
+                    continue
+
+            self.t_esp_anterior = t
+            self.ultimo_rx = time.monotonic()
+
+            # --------------------------------------------------
+            # Histórico do monitoramento
+            # --------------------------------------------------
             self.t.append(t)
             self.r1.append(a)
             self.r2.append(b)
@@ -547,37 +553,32 @@ class Painel:
             self.f2.append(self.filtro2.passo(b))
 
             self.leituras += 2
-
-            self.falhas += (
-                int(np.isnan(a))
-                + int(np.isnan(b))
-            )
+            self.falhas += int(np.isnan(a)) + int(np.isnan(b))
 
             # Limita o tamanho do histórico gráfico.
             while len(self.t) > MAX_PONTOS_GRAFICO:
-
                 self.t.popleft()
                 self.r1.popleft()
                 self.r2.popleft()
                 self.f1.popleft()
                 self.f2.popleft()
 
-            # Se estiver gravando, adiciona ao buffer.
-            if self.estado == "gravando":
+            # --------------------------------------------------
+            # Gravação: o tempo vem do relógio do ESP32
+            # --------------------------------------------------
+            if self.estado == "gravando" and not self.fim_pendente:
 
-                agora = time.monotonic()
+                if self.t0_esp is None:
+                    self.t0_esp = t     # primeira amostra = t_rel 0
 
-                t_rel = int(
-                    (agora - self.inicio_gravacao) * 1000
-                )
+                t_rel = t - self.t0_esp
 
-                # Guarda valores brutos, incluindo -1.
-                self.buffer_amostra.append([
-                    t,
-                    t_rel,
-                    a_bruto,
-                    b_bruto
-                ])
+                if t_rel >= DURACAO_COLETA * 1000:
+                    # A janela fechou. Esta amostra já está fora dela.
+                    self.fim_pendente = True
+                else:
+                    # Guarda valores brutos, incluindo -1.
+                    self.buffer_amostra.append([t, t_rel, a_bruto, b_bruto])
 
     # ==========================================================
     # 11. SALVAMENTO DA AMOSTRA
@@ -586,43 +587,37 @@ class Painel:
     def salvar_amostra(self):
 
         if not self.buffer_amostra:
-            self.status.set_text(
-                "Nenhuma leitura capturada. Amostra descartada."
-            )
+            self.status.set_text("Nenhuma leitura capturada. Amostra descartada.")
+            self.numero_amostra -= 1
             self.estado = "pronto"
+            self.t0_esp = None
+            self.fim_pendente = False
             return
 
         gesto = self.txt_gesto.text.strip()
         pessoa = self.txt_pessoa.text.strip()
         objeto = self.txt_objeto.text.strip()
 
+        n = len(self.buffer_amostra)
+
         # Índice inicial no CSV mestre.
         inicio_idx = self.indice_global
 
-        # O instante inicial da gravação (millis do ESP32).
+        # Instantes inicial e final (millis do ESP32).
         inicio_ms = self.buffer_amostra[0][0]
-
-        # Instante final.
         fim_ms = self.buffer_amostra[-1][0]
 
         # Índice final exclusivo: a próxima linha a ser escrita.
-        fim_idx = inicio_idx + len(self.buffer_amostra)
+        fim_idx = inicio_idx + n
 
         # ------------------------------------------------------
         # Escreve os dados brutos no CSV mestre.
         # ------------------------------------------------------
 
-        with open(
-            self.arquivo_dados,
-            "a",
-            newline="",
-            encoding="utf-8"
-        ) as arquivo:
-
-            escritor = csv.writer(arquivo)
+        with open(self.arquivo_dados, "a", newline="", encoding="utf-8") as arq:
+            escritor = csv.writer(arq)
 
             for t, t_rel, d1, d2 in self.buffer_amostra:
-
                 escritor.writerow([
                     t,
                     t_rel,
@@ -632,49 +627,44 @@ class Painel:
                     pessoa,
                     objeto,
                     self.id_sessao,
-                    self.numero_amostra
+                    self.numero_amostra,
                 ])
 
         # ------------------------------------------------------
-        # Calcula quantidade de falhas.
+        # Falhas (cada sensor inválido conta separadamente).
         # ------------------------------------------------------
 
+        total_leituras = n * 2
 
-        # Total de leituras de sensores:
-        # cada amostra contém duas leituras (d1 e d2).
-        total_leituras = len(self.buffer_amostra) * 2
-
-        # Conta cada sensor inválido separadamente.
         falhas = sum(
             int(d1 < 0) + int(d2 < 0)
             for _, _, d1, d2 in self.buffer_amostra
         )
 
-        percentual_falhas = (
-            100 * falhas / total_leituras
-            if total_leituras > 0
-            else 0
-        )
+        percentual_falhas = 100 * falhas / total_leituras
 
-        duracao_ms = (
-            self.buffer_amostra[-1][1]
-            - self.buffer_amostra[0][1]
-        )
+        # ------------------------------------------------------
+        # Qualidade temporal (tudo no relógio do ESP32).
+        # ------------------------------------------------------
+
+        ts = np.array([r[0] for r in self.buffer_amostra])
+        dts = np.diff(ts)
+
+        if len(dts) > 0:
+            dt_medio = float(dts.mean())
+            dt_max = int(dts.max())
+            n_buracos = int((dts > LIMITE_BURACO_MS).sum())
+        else:
+            dt_medio, dt_max, n_buracos = 0.0, 0, 0
+
+        duracao_ms = self.buffer_amostra[-1][1] - self.buffer_amostra[0][1]
 
         # ------------------------------------------------------
         # Registra o segmento no CSV de índices.
         # ------------------------------------------------------
 
-        with open(
-            self.arquivo_segmentos,
-            "a",
-            newline="",
-            encoding="utf-8"
-        ) as arquivo:
-
-            escritor = csv.writer(arquivo)
-
-            escritor.writerow([
+        with open(self.arquivo_segmentos, "a", newline="", encoding="utf-8") as arq:
+            csv.writer(arq).writerow([
                 self.numero_amostra,
                 gesto,
                 pessoa,
@@ -686,28 +676,35 @@ class Painel:
                 inicio_ms,
                 fim_ms,
                 duracao_ms,
-                len(self.buffer_amostra),
+                n,
                 falhas,
-                round(percentual_falhas, 2)
+                round(percentual_falhas, 2),
             ])
 
         # Atualiza o índice global para a próxima amostra.
         self.indice_global = fim_idx
 
+        esperado = DURACAO_COLETA * 1000 / PERIODO_ESP_MS
+        aviso = ""
+        if n_buracos > 0 or n < 0.9 * esperado:
+            aviso = f" | ATENÇÃO: {n_buracos} buraco(s), dt máx {dt_max} ms"
+
         print(
-            f"Salvo: amostra {self.numero_amostra} | "
-            f"{len(self.buffer_amostra)} leituras | "
-            f"{percentual_falhas:.1f}% de falhas"
+            f"Salvo: amostra {self.numero_amostra} | {n} leituras | "
+            f"{percentual_falhas:.1f}% de falhas | "
+            f"dt médio {dt_medio:.1f} ms, máx {dt_max} ms, buracos {n_buracos}"
         )
 
         self.status.set_text(
             f"SALVO: {gesto} | Amostra {self.numero_amostra} | "
-            f"{len(self.buffer_amostra)} leituras | "
-            f"Falhas: {percentual_falhas:.1f}% | R = próxima"
+            f"{n} leituras | Falhas: {percentual_falhas:.1f}%"
+            f"{aviso} | R = próxima"
         )
 
         self.estado = "pronto"
         self.buffer_amostra = []
+        self.t0_esp = None
+        self.fim_pendente = False
 
     # ==========================================================
     # 12. LIMPAR HISTÓRICO VISUAL
@@ -717,13 +714,7 @@ class Painel:
 
         # Limpa somente os gráficos e os filtros.
         # Não apaga nenhum arquivo de coleta.
-        for fila in (
-            self.t,
-            self.r1,
-            self.r2,
-            self.f1,
-            self.f2
-        ):
+        for fila in (self.t, self.r1, self.r2, self.f1, self.f2):
             fila.clear()
 
         self.filtro1.reiniciar()
@@ -740,22 +731,27 @@ class Painel:
 
     def estatisticas(self):
 
-        for nome, fila in (
-            ("d1", self.r1),
-            ("d2", self.r2)
-        ):
+        for nome, fila in (("d1", self.r1), ("d2", self.r2)):
 
-            valores = np.array(fila)
+            valores = np.array(fila, dtype=float)
             valores = valores[~np.isnan(valores)]
 
             if len(valores) > 3:
-
                 print(
                     f"{nome} bruto: "
                     f"média = {valores.mean():.2f} cm | "
                     f"desvio = {valores.std():.2f} cm | "
                     f"n = {len(valores)}"
                 )
+
+        if len(self.t) > 3:
+            dts = np.diff(np.array(self.t))
+            print(
+                f"dt (ESP32): média = {dts.mean():.1f} ms | "
+                f"máx = {dts.max()} ms | "
+                f"buracos (> {LIMITE_BURACO_MS} ms) = "
+                f"{int((dts > LIMITE_BURACO_MS).sum())}"
+            )
 
     # ==========================================================
     # 14. ATUALIZAÇÃO DOS GRÁFICOS E ESTADOS DA COLETA
@@ -777,40 +773,42 @@ class Painel:
             restante = self.instante_estado - agora
 
             if restante > 0:
-
                 self.status.set_text(
                     f"Prepare-se! Gravação em {int(restante) + 1}"
                 )
-
             else:
-
-                # A contagem terminou.
-                # Começa a captura.
+                # A contagem terminou. Começa a captura.
+                # O t_rel 0 será a próxima leitura que chegar do ESP32.
                 self.estado = "gravando"
                 self.inicio_gravacao = agora
+                self.t0_esp = None
+                self.fim_pendente = False
 
                 self.status.set_text(
                     f"GRAVANDO: {self.txt_gesto.text.upper()}!"
                 )
-
                 print("Gravando gesto...")
 
         elif self.estado == "gravando":
 
-            duracao = agora - self.inicio_gravacao
+            if self.fim_pendente:
+                # A janela fechou pelo relógio do ESP32.
+                self.salvar_amostra()
 
-            restante = DURACAO_COLETA - duracao
-
-            if restante > 0:
-
-                self.status.set_text(
-                    f"GRAVANDO... {restante:.1f} s"
-                )
+            elif agora - self.inicio_gravacao > DURACAO_COLETA + SEGURO_EXTRA_S:
+                # Seguro: a serial parou de chegar durante a gravação.
+                print("Aviso: gravação encerrada pelo seguro (serial parou).")
+                self.salvar_amostra()
 
             else:
+                if self.t0_esp is not None and self.buffer_amostra:
+                    decorrido = self.buffer_amostra[-1][1] / 1000.0
+                else:
+                    decorrido = 0.0
 
-                # Finaliza e salva automaticamente.
-                self.salvar_amostra()
+                self.status.set_text(
+                    f"GRAVANDO... {max(DURACAO_COLETA - decorrido, 0):.1f} s"
+                )
 
         # ------------------------------------------------------
         # Se ainda não há dados, não há gráficos para atualizar.
@@ -820,13 +818,17 @@ class Painel:
             return ()
 
         t = np.array(self.t)
-        ra = np.array(self.r1)
-        rb = np.array(self.r2)
-        fa = np.array(self.f1)
-        fb = np.array(self.f2)
+        ra = np.array(self.r1, dtype=float)
+        rb = np.array(self.r2, dtype=float)
+        fa = np.array(self.f1, dtype=float)
+        fb = np.array(self.f2, dtype=float)
 
         # Tempo relativo ao ponto mais recente.
         rel = (t - t[-1]) / 1000.0
+
+        # Mostra só a janela visual (o deque guarda mais que isso).
+        vis = rel >= -JANELA_S
+        t, ra, rb, fa, fb, rel = (x[vis] for x in (t, ra, rb, fa, fb, rel))
 
         # ------------------------------------------------------
         # Gráficos temporais
@@ -842,15 +844,8 @@ class Painel:
         falha_a = np.isnan(ra)
         falha_b = np.isnan(rb)
 
-        self.x1.set_data(
-            rel[falha_a],
-            np.full(falha_a.sum(), LIM_CM[0] + 1)
-        )
-
-        self.x2.set_data(
-            rel[falha_b],
-            np.full(falha_b.sum(), LIM_CM[0] + 1)
-        )
+        self.x1.set_data(rel[falha_a], np.full(falha_a.sum(), LIM_CM[0] + 1))
+        self.x2.set_data(rel[falha_b], np.full(falha_b.sum(), LIM_CM[0] + 1))
 
         # ------------------------------------------------------
         # Gráfico XY
@@ -858,46 +853,28 @@ class Painel:
 
         ok_bruto = ~falha_a & ~falha_b
 
-        self.bruto_xy.set_data(
-            ra[ok_bruto],
-            rb[ok_bruto]
-        )
+        self.bruto_xy.set_data(ra[ok_bruto], rb[ok_bruto])
 
         ok_filtrado = ~np.isnan(fa) & ~np.isnan(fb)
 
-        self.pontos.set_offsets(
-            np.c_[fa[ok_filtrado], fb[ok_filtrado]]
-        )
-
+        self.pontos.set_offsets(np.c_[fa[ok_filtrado], fb[ok_filtrado]])
         self.pontos.set_array(-rel[ok_filtrado])
 
-        self.trilha.set_data(
-            fa[ok_filtrado],
-            fb[ok_filtrado]
-        )
+        self.trilha.set_data(fa[ok_filtrado], fb[ok_filtrado])
 
         if ok_filtrado.any():
-
-            self.atual.set_data(
-                [fa[ok_filtrado][-1]],
-                [fb[ok_filtrado][-1]]
-            )
-
+            self.atual.set_data([fa[ok_filtrado][-1]], [fb[ok_filtrado][-1]])
         else:
-
             self.atual.set_data([], [])
 
         # ------------------------------------------------------
         # Porcentagem geral de falhas no monitoramento
         # ------------------------------------------------------
 
-        pct = (
-            100 * self.falhas / max(self.leituras, 1)
-        )
+        pct = 100 * self.falhas / max(self.leituras, 1)
 
         self.ax_xy.set_title(
-            f"Trajetória d1 × d2 | "
-            f"Leituras inválidas: {pct:.1f}%"
+            f"Trajetória d1 × d2 | Leituras inválidas: {pct:.1f}%"
         )
 
         return ()
@@ -913,16 +890,13 @@ def main():
 
     print("=== MONITORAMENTO E COLETA DE GESTOS ===")
     print(f"Porta serial: {porta}")
+    print(f"Firmware esperado: {FIRMWARE}")
     print("Pressione R para iniciar uma coleta.")
     print("Pressione Q para fechar.")
 
     try:
 
-        with serial.Serial(
-            porta,
-            BAUDRATE,
-            timeout=0.05
-        ) as ser:
+        with serial.Serial(porta, BAUDRATE, timeout=0.05) as ser:
 
             # Aguarda o ESP32 estabilizar após abrir a serial.
             time.sleep(2)
@@ -930,12 +904,12 @@ def main():
 
             painel = Painel(ser)
 
-            # Atualiza a janela periodicamente.
-            anim = FuncAnimation(
+            # Mantém a referência para a animação não ser coletada.
+            anim = FuncAnimation(  # noqa: F841
                 painel.fig,
                 painel.atualizar,
                 interval=50,
-                cache_frame_data=False
+                cache_frame_data=False,
             )
 
             plt.show()
